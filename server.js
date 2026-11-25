@@ -106,6 +106,7 @@ app.use('/api/auth', require('./routes/auth'));
 app.use('/api/tasks', require('./routes/tasks'));
 app.use('/api/stats', require('./routes/stats'));
 app.use('/api/settings', require('./routes/settings'));
+app.use('/api/models', require('./routes/models'));
 
 // SPA fallback
 app.get('*', (req, res) => {

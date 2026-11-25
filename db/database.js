@@ -113,6 +113,54 @@ function migrateDb() {
       console.error('[Migration] license 表迁移异常:', e.message);
     }
 
+    // 确保 providers / models 表存在（模型配置）
+    try {
+      db.run(`
+        CREATE TABLE IF NOT EXISTS providers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          base_url TEXT NOT NULL,
+          api_key TEXT DEFAULT '',
+          protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+          enabled INTEGER DEFAULT 1,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      db.run(`
+        CREATE TABLE IF NOT EXISTS models (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          provider_id INTEGER NOT NULL,
+          model_key TEXT NOT NULL,
+          display_name TEXT,
+          category TEXT DEFAULT 'other' CHECK(category IN ('text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'chat', 'other')),
+          protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+          enabled INTEGER DEFAULT 1,
+          is_custom INTEGER DEFAULT 0,
+          sort_order INTEGER DEFAULT 0,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(provider_id, model_key),
+          FOREIGN KEY (provider_id) REFERENCES providers(id)
+        )
+      `);
+      saveDb();
+    } catch (e) {
+      console.error('[Migration] providers/models 表迁移异常:', e.message);
+    }
+
+    // tasks 表增加模型相关字段
+    try {
+      const taskTable = queryAll("SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'");
+      if (taskTable.length > 0 && !taskTable[0].sql.includes('model_id')) {
+        console.log('[Migration] 添加 tasks 表 model_id / model_name 字段...');
+        db.run('ALTER TABLE tasks ADD COLUMN model_id INTEGER');
+        db.run('ALTER TABLE tasks ADD COLUMN model_name TEXT');
+        saveDb();
+      }
+    } catch (e) {
+      console.error('[Migration] tasks 模型字段迁移异常:', e.message);
+    }
+
     console.log('[Migration] 数据库迁移完成');
   } catch (err) {
     console.error('[Migration] 迁移失败:', err.message);

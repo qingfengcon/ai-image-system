@@ -43,6 +43,32 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('default_output_format', 'pn
 INSERT OR IGNORE INTO settings (key, value) VALUES ('max_tasks_per_user_per_day', '100');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('system_name', 'AI图片处理系统');
 
+CREATE TABLE IF NOT EXISTS providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  api_key TEXT DEFAULT '',
+  protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+  enabled INTEGER DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS models (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id INTEGER NOT NULL,
+  model_key TEXT NOT NULL,
+  display_name TEXT,
+  category TEXT DEFAULT 'other' CHECK(category IN ('text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'chat', 'other')),
+  protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+  enabled INTEGER DEFAULT 1,
+  is_custom INTEGER DEFAULT 0,
+  sort_order INTEGER DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(provider_id, model_key),
+  FOREIGN KEY (provider_id) REFERENCES providers(id)
+);
+
 CREATE TABLE IF NOT EXISTS license (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   machine_id TEXT NOT NULL,

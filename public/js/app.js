@@ -49,6 +49,8 @@ const state = {
   stats: {},
   globalStats: {},
   uploadFiles: [],
+  models: [],
+  generateModelId: '',
   generating: false,
   generateMode: 'image', // 'image' or 'video'
   generateType: 'text-to-image',
@@ -189,6 +191,16 @@ async function loadPublicSettings() {
     if (data.default_aspect_ratio) state.settings.default_aspect_ratio = data.default_aspect_ratio;
     if (data.default_output_format) state.settings.default_output_format = data.default_output_format;
   } catch (e) { /* 忽略 */ }
+}
+
+// 加载前台可用模型（与后台模型配置同步）
+async function loadAvailableModels() {
+  if (!state.token) { state.models = []; return; }
+  try {
+    state.models = await api('GET', '/models/available');
+  } catch (e) {
+    state.models = [];
+  }
 }
 
 // ===== API 工具 =====
@@ -368,6 +380,7 @@ function bindAuthEvents() {
       localStorage.setItem('user', JSON.stringify(res.user));
       showToast(mode === 'login' ? '登录成功' : '注册成功', 'success');
       loadPublicSettings();
+      await loadAvailableModels();
       render();
     } catch (err) {
       errEl.textContent = err.message;
@@ -474,11 +487,83 @@ function renderPage() {
   }
 }
 
+// ===== 提示词任务拆分（前端规则解析，不调用大模型） =====
+const CN_NUM = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+
+function zhNumber(s) {
+  return /^\d+$/.test(s) ? parseInt(s, 10) : (CN_NUM[s] || 0);
+}
+
+// 按「序号标记」把一段提示词拆成多个子任务；不足 2 个有效子任务时保持原文
+function splitPromptTasks(text) {
+  const source = String(text || '').trim();
+  if (!source) return [];
+
+  const re = /(?:第\s*)?(\d{1,2}|[一二三四五六七八九十])\s*[、.．:：)）]\s*/g;
+  const markers = [];
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    const value = zhNumber(m[1]);
+    // 丢弃 0 与超过 20 的编号（可顺带过滤日期等误匹配）
+    if (value > 0 && value <= 20) markers.push({ index: m.index, end: re.lastIndex });
+  }
+
+  if (markers.length < 2) return [{ prompt: source, label: source.slice(0, 64) }];
+
+  // 第一个序号之前的文本作为公共前缀，去掉尾部标点与承接词
+  const prefix = source.slice(0, markers[0].index)
+    .replace(/[\s，,；;：:。！？!?]+$/g, '')
+    .replace(/(?:分别)?(?:进行|执行|完成|处理|实现|制作|做)?\s*$/u, '')
+    .replace(/[\s，,；;：:。！？!?]+$/g, '')
+    .trim();
+
+  const tasks = [];
+  markers.forEach((mk, i) => {
+    const next = markers[i + 1];
+    const description = source.slice(mk.end, next ? next.index : source.length)
+      .replace(/^[\s，,；;：:。！？!?]+/, '')
+      .replace(/[\s，,；;：:。！？!?]+$/, '')
+      .replace(/(?:等(?:操作|处理|任务)|的(?:操作|处理)|操作|处理)$/u, '')
+      .trim();
+    if (!description) return;
+    tasks.push({
+      prompt: [prefix, description].filter(Boolean).join('，'),
+      label: description.replace(/\s+/g, ' ').slice(0, 64)
+    });
+  });
+
+  // 兜底：有效子任务不足 2 个时不丢内容
+  return tasks.length > 1 ? tasks : [{ prompt: source, label: source.slice(0, 64) }];
+}
+
+// 输入区实时预估本次将产生的任务与作品数量
+function updateTaskPlan() {
+  const el = document.getElementById('task-plan');
+  if (!el) return;
+  const prompt = (document.getElementById('gen-prompt')?.value || '').trim();
+  if (!prompt) {
+    el.textContent = '可用「1、2、3、」等序号一次描述多个作品，系统会自动拆分为独立任务';
+    return;
+  }
+  const count = splitPromptTasks(prompt).length;
+  if (state.generateMode === 'video') {
+    const duration = document.getElementById('gen-duration')?.value || '5';
+    el.textContent = count > 1 ? `将拆分为 ${count} 个视频任务 · 每个 ${duration} 秒` : `1 个视频任务 · ${duration} 秒`;
+  } else {
+    const copies = parseInt(document.getElementById('gen-count')?.value, 10) || 1;
+    el.textContent = count > 1 ? `将拆分为 ${count} 个任务 × ${copies} 张，共 ${count * copies} 张` : `1 个任务 · ${copies} 张图像`;
+  }
+}
+
 // ===== 生成页面（图片+视频） =====
 function renderGenerate(container) {
   const isVideo = state.generateMode === 'video';
   const pageTitle = isVideo ? '视频生成' : '图片生成';
-  const pageDesc = isVideo ? '使用Kling 2.5 Turbo Pro模型生成视频' : '使用文生图或图生图生成您想要的图片';
+  const pageDesc = isVideo ? '使用所选模型生成视频' : '使用文生图或图生图生成您想要的图片';
+  const availableModels = (state.models || []).filter(m => m.category === state.generateType);
+  if (state.generateModelId && !availableModels.some(m => String(m.id) === String(state.generateModelId))) {
+    state.generateModelId = '';
+  }
 
   container.innerHTML = `
     <div class="page-header">
@@ -503,8 +588,21 @@ function renderGenerate(container) {
         </div>
 
         <div class="form-group">
+          <label>模型 ${availableModels.length ? '' : '（系统默认）'}</label>
+          <select id="gen-model" ${availableModels.length ? '' : 'disabled'}>
+            ${availableModels.length
+              ? availableModels.map(m => `
+                <option value="${m.id}" ${String(m.id) === String(state.generateModelId) ? 'selected' : ''}>${escapeHtml(m.display_name || m.model_key)} · ${escapeHtml(m.provider_name || '')}</option>
+              `).join('')
+              : '<option value="">系统默认模型</option>'}
+          </select>
+          ${availableModels.length ? '' : '<div class="hint">管理员尚未配置该功能的可用模型，将使用系统默认模型</div>'}
+        </div>
+
+        <div class="form-group">
           <label>提示词 *</label>
           <textarea id="gen-prompt" rows="4" placeholder="${isVideo ? '描述你想生成的视频内容，包括场景、动作、镜头运动等...' : '描述你想生成的图片内容，越详细效果越好...'}"></textarea>
+          <div class="hint" id="task-plan"></div>
         </div>
 
         <div id="image-upload-section" style="display:${(isVideo && state.generateType === 'image-to-video') || (!isVideo && state.generateType === 'image-to-image') ? 'block' : 'none'}">
@@ -599,6 +697,15 @@ function renderGenerate(container) {
                 <option value="true">开启</option>
               </select>
             </div>
+            <div class="form-group">
+              <label>处理次数</label>
+              <select id="gen-count">
+                <option value="1" selected>1 次</option>
+                <option value="2">2 次</option>
+                <option value="3">3 次</option>
+                <option value="4">4 次</option>
+              </select>
+            </div>
           </div>
         `}
 
@@ -649,6 +756,13 @@ function renderGenerate(container) {
     });
   });
 
+  // 记住所选模型
+  const modelSelect = document.getElementById('gen-model');
+  if (modelSelect) {
+    if (!state.generateModelId && modelSelect.value) state.generateModelId = modelSelect.value;
+    modelSelect.addEventListener('change', () => { state.generateModelId = modelSelect.value; });
+  }
+
   const uploadArea = document.getElementById('upload-area');
   const fileInput = document.getElementById('file-input');
   if (uploadArea && fileInput) {
@@ -665,6 +779,15 @@ function renderGenerate(container) {
 
   // 渲染已上传预览
   renderUploadPreview();
+
+  // 提示词拆分预估
+  const promptInput = document.getElementById('gen-prompt');
+  if (promptInput) promptInput.addEventListener('input', updateTaskPlan);
+  const countSelect = document.getElementById('gen-count');
+  if (countSelect) countSelect.addEventListener('change', updateTaskPlan);
+  const durationSelect = document.getElementById('gen-duration');
+  if (durationSelect) durationSelect.addEventListener('change', updateTaskPlan);
+  updateTaskPlan();
 
   document.getElementById('gen-submit').addEventListener('click', handleGenerate);
 }
@@ -710,62 +833,90 @@ async function handleGenerate() {
     return;
   }
 
+  // 注意：渲染 loading 状态会重建表单，必须在重新渲染前读取用户选择的参数，
+  // 否则会读到重建后的默认值，导致提交的比例与页面选择不一致
+  const aspectRatio = document.getElementById('gen-aspect').value;
+  const modelEl = document.getElementById('gen-model');
+  const modelId = modelEl ? modelEl.value : '';
+  state.generateModelId = modelId;
+  const videoParams = isVideo ? {
+    aspect_ratio: aspectRatio,
+    duration: document.getElementById('gen-duration').value,
+    guidance_scale: document.getElementById('gen-guidance-scale').value,
+    model_id: modelId || undefined
+  } : null;
+  const negativePromptEl = document.getElementById('gen-negative-prompt');
+  if (videoParams && negativePromptEl) videoParams.negative_prompt = negativePromptEl.value;
+  const imageParams = isVideo ? null : {
+    aspect_ratio: aspectRatio,
+    resolution: document.getElementById('gen-resolution').value,
+    output_format: document.getElementById('gen-format').value,
+    enable_web_search: document.getElementById('gen-web-search').value === 'true',
+    num_images: parseInt(document.getElementById('gen-count').value, 10) || 1,
+    model_id: modelId || undefined
+  };
+
+  // 按序号拆分提示词：每个子任务各自生成
+  const tasks = splitPromptTasks(prompt).map(t => t.prompt);
+  const totalTasks = tasks.length * (isVideo ? 1 : imageParams.num_images);
+  if (totalTasks > 12) {
+    showToast(`单次最多 12 个任务，当前将生成 ${totalTasks} 个，请减少拆分或处理次数`, 'warning');
+    return;
+  }
+
   state.generating = true;
   renderGenerate(document.getElementById('page-content'));
 
   try {
     if (isVideo) {
       // 视频生成
-      const videoParams = {
-        aspect_ratio: document.getElementById('gen-aspect').value,
-        duration: document.getElementById('gen-duration').value,
-        guidance_scale: document.getElementById('gen-guidance-scale').value
-      };
-      const negativePrompt = document.getElementById('gen-negative-prompt');
-      if (negativePrompt) videoParams.negative_prompt = negativePrompt.value;
 
       if (state.generateType === 'text-to-video') {
-        const res = await api('POST', '/tasks/text-to-video', { prompt, ...videoParams });
-        showToast('视频任务已提交，正在生成...', 'info');
-        pollTaskStatus(res.taskId, true);
+        const res = await api('POST', '/tasks/text-to-video', { prompt, tasks, ...videoParams });
+        const ids = res.taskIds || [res.taskId];
+        showToast(ids.length > 1 ? `已提交 ${ids.length} 个视频任务，正在生成...` : '视频任务已提交，正在生成...', 'info');
+        pollTaskStatus(ids, true);
       } else {
         const formData = new FormData();
         formData.append('prompt', prompt);
+        formData.append('tasks', JSON.stringify(tasks));
         formData.append('aspect_ratio', videoParams.aspect_ratio);
         formData.append('duration', videoParams.duration);
         formData.append('guidance_scale', videoParams.guidance_scale);
         if (videoParams.negative_prompt) formData.append('negative_prompt', videoParams.negative_prompt);
+        if (modelId) formData.append('model_id', modelId);
         state.uploadFiles.forEach(f => formData.append('images', f));
 
         const res = await api('POST', '/tasks/image-to-video', formData, true);
-        showToast('视频任务已提交，正在生成...', 'info');
-        pollTaskStatus(res.taskId, true);
+        const ids = res.taskIds || [res.taskId];
+        showToast(ids.length > 1 ? `已提交 ${ids.length} 个视频任务，正在生成...` : '视频任务已提交，正在生成...', 'info');
+        pollTaskStatus(ids, true);
       }
     } else {
       // 图片生成
-      const params = {
-        aspect_ratio: document.getElementById('gen-aspect').value,
-        resolution: document.getElementById('gen-resolution').value,
-        output_format: document.getElementById('gen-format').value,
-        enable_web_search: document.getElementById('gen-web-search').value === 'true'
-      };
+      const params = imageParams;
 
       if (state.generateType === 'text-to-image') {
-        const res = await api('POST', '/tasks/text-to-image', { prompt, ...params });
-        showToast('任务已提交，正在生成...', 'info');
-        pollTaskStatus(res.taskId);
+        const res = await api('POST', '/tasks/text-to-image', { prompt, tasks, ...params });
+        const ids = res.taskIds || [res.taskId];
+        showToast(ids.length > 1 ? `已提交 ${ids.length} 个任务，正在生成...` : '任务已提交，正在生成...', 'info');
+        pollTaskStatus(ids);
       } else {
         const formData = new FormData();
         formData.append('prompt', prompt);
+        formData.append('tasks', JSON.stringify(tasks));
         formData.append('aspect_ratio', params.aspect_ratio);
         formData.append('resolution', params.resolution);
         formData.append('output_format', params.output_format);
         formData.append('enable_web_search', params.enable_web_search);
+        formData.append('num_images', params.num_images);
+        if (modelId) formData.append('model_id', modelId);
         state.uploadFiles.forEach(f => formData.append('images', f));
 
         const res = await api('POST', '/tasks/image-to-image', formData, true);
-        showToast('任务已提交，正在生成...', 'info');
-        pollTaskStatus(res.taskId);
+        const ids = res.taskIds || [res.taskId];
+        showToast(ids.length > 1 ? `已提交 ${ids.length} 个任务，正在生成...` : '任务已提交，正在生成...', 'info');
+        pollTaskStatus(ids);
       }
     }
   } catch (err) {
@@ -775,37 +926,63 @@ async function handleGenerate() {
   }
 }
 
-async function pollTaskStatus(taskId, isVideo) {
+async function pollTaskStatus(taskIds, isVideo) {
+  const ids = Array.isArray(taskIds) ? taskIds : [taskIds];
   const maxAttempts = isVideo ? 120 : 80;
-  let attempts = 0;
+  const pending = new Set(ids);
+  // 用 Map 按任务ID收集结果，避免重复查询把同一任务收集多次
+  const completed = new Map();
+  const failed = new Map();
 
-  const interval = setInterval(async () => {
-    attempts++;
-    if (attempts > maxAttempts) {
-      clearInterval(interval);
-      state.generating = false;
-      showToast('生成超时，请在任务列表中查看', 'warning');
-      renderGenerate(document.getElementById('page-content'));
-      return;
-    }
+  // 串行轮询：上一轮所有查询结束后再等 3 秒进入下一轮，避免 setInterval 重叠执行
+  for (let attempt = 1; attempt <= maxAttempts && pending.size > 0; attempt++) {
+    if (attempt > 1) await new Promise(r => setTimeout(r, 3000));
 
-    try {
-      const task = await api('POST', `/tasks/${taskId}/check`);
-      if (task.status === 'completed') {
-        clearInterval(interval);
-        state.generating = false;
-        showToast(isVideo ? '视频生成成功！' : '图片生成成功！', 'success');
-        showResult(task);
-      } else if (task.status === 'failed') {
-        clearInterval(interval);
-        state.generating = false;
-        showToast('生成失败: ' + (task.error || '未知错误'), 'error');
-        renderGenerate(document.getElementById('page-content'));
+    await Promise.all([...pending].map(async (id) => {
+      try {
+        const task = await api('POST', `/tasks/${id}/check`);
+        if (!pending.has(id)) return; // 本轮已被其他请求处理
+        if (task.status === 'completed') {
+          pending.delete(id);
+          completed.set(id, task);
+        } else if (task.status === 'failed') {
+          pending.delete(id);
+          failed.set(id, task);
+        }
+      } catch (err) {
+        // 单个任务查询失败不影响其他任务，继续轮询
       }
-    } catch (err) {
-      // 继续轮询
-    }
-  }, 3000);
+    }));
+  }
+
+  state.generating = false;
+
+  if (pending.size > 0) {
+    showToast('生成超时，请在任务列表中查看', 'warning');
+    renderGenerate(document.getElementById('page-content'));
+    return;
+  }
+
+  if (completed.size === 0) {
+    const firstFailed = failed.values().next().value;
+    showToast('生成失败: ' + (firstFailed?.error || '未知错误'), 'error');
+    renderGenerate(document.getElementById('page-content'));
+    return;
+  }
+
+  const outputs = [];
+  completed.forEach(t => {
+    try { outputs.push(...JSON.parse(t.output_images || '[]')); } catch {}
+  });
+  // 去重，避免同一张图重复展示
+  const uniqueOutputs = [...new Set(outputs)];
+  const firstFailed = failed.values().next().value;
+  if (failed.size > 0) {
+    showToast(`成功 ${completed.size} 个，失败 ${failed.size} 个：${firstFailed?.error || '未知错误'}`, 'warning');
+  } else {
+    showToast(isVideo ? '视频生成成功！' : `图片生成成功${ids.length > 1 ? `（共 ${uniqueOutputs.length} 张）` : ''}！`, 'success');
+  }
+  showResult({ ...completed.values().next().value, output_images: JSON.stringify(uniqueOutputs) });
 }
 
 function showResult(task) {
@@ -1775,6 +1952,12 @@ async function renderSettings(container) {
         </div>
       </div>
     </div>
+    <div class="settings-section" style="margin-top:24px">
+      <h3>${ICON.folder} 模型配置</h3>
+      <div id="model-manager">
+        <div class="loading-overlay"><div class="loading-spinner"></div><p>加载模型配置...</p></div>
+      </div>
+    </div>
     <div style="margin-top:24px;text-align:center">
       <button class="btn btn-primary" id="save-settings" style="width:auto;padding:12px 48px">保存设置</button>
     </div>
@@ -1844,6 +2027,270 @@ async function renderSettings(container) {
       showToast(err.message, 'error');
     }
   });
+
+  renderModelManager();
+}
+
+// ===== 后台模型管理 =====
+const MODEL_CATEGORY_LABELS = {
+  'text-to-image': '文生图',
+  'image-to-image': '图生图',
+  'text-to-video': '文生视频',
+  'image-to-video': '图生视频',
+  chat: '对话',
+  other: '其他'
+};
+const MODEL_PROTOCOL_LABELS = {
+  openai: 'OpenAI 兼容',
+  wavespeed: 'WaveSpeed 原生'
+};
+
+function modelCategoryOptions(selected) {
+  return Object.entries(MODEL_CATEGORY_LABELS)
+    .map(([value, label]) => `<option value="${value}" ${value === selected ? 'selected' : ''}>${label}</option>`)
+    .join('');
+}
+
+function modelProtocolOptions(selected) {
+  return Object.entries(MODEL_PROTOCOL_LABELS)
+    .map(([value, label]) => `<option value="${value}" ${value === selected ? 'selected' : ''}>${label}</option>`)
+    .join('');
+}
+
+function providerModelsHtml(list) {
+  if (!list.length) {
+    return '<p style="font-size:13px;color:var(--text-secondary);margin-top:12px">暂无模型，点击「一键拉取模型」自动获取。</p>';
+  }
+  return `
+    <div style="max-height:360px;overflow:auto;margin-top:12px">
+      <table class="task-table" style="width:100%;font-size:13px">
+        <thead>
+          <tr>
+            <th style="width:50px">启用</th>
+            <th>模型 ID</th>
+            <th style="width:160px">显示名称</th>
+            <th style="width:120px">功能分类</th>
+            <th style="width:130px">协议</th>
+            <th style="width:130px">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list.map(m => `
+            <tr data-model-id="${m.id}">
+              <td><input type="checkbox" class="m-enabled" ${m.enabled ? 'checked' : ''}></td>
+              <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(m.model_key)}">${escapeHtml(m.model_key)}</td>
+              <td><input class="m-name" value="${escapeHtml(m.display_name || '')}" style="width:100%"></td>
+              <td><select class="m-category">${modelCategoryOptions(m.category)}</select></td>
+              <td><select class="m-protocol">${modelProtocolOptions(m.protocol)}</select></td>
+              <td style="white-space:nowrap">
+                <button class="btn btn-secondary btn-sm" data-action="save-model">保存</button>
+                <button class="btn btn-secondary btn-sm" data-action="delete-model">删除</button>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function providerCardHtml(provider, list) {
+  return `
+    <div class="card" style="margin-bottom:16px;padding:16px" data-provider-id="${provider.id}">
+      <div class="option-row">
+        <div class="form-group">
+          <label>名称</label>
+          <input class="p-name" value="${escapeHtml(provider.name)}">
+        </div>
+        <div class="form-group">
+          <label>Base URL</label>
+          <input class="p-url" value="${escapeHtml(provider.base_url)}">
+        </div>
+        <div class="form-group">
+          <label>API Key</label>
+          <input class="p-key" type="password" value="${escapeHtml(provider.api_key || '')}" placeholder="sk-...">
+        </div>
+        <div class="form-group">
+          <label>默认协议</label>
+          <select class="p-protocol">${modelProtocolOptions(provider.protocol)}</select>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px">
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px">
+          <input type="checkbox" class="p-enabled" ${provider.enabled ? 'checked' : ''}> 启用该平台
+        </label>
+        <button class="btn btn-secondary btn-sm" data-action="save-provider">保存</button>
+        <button class="btn btn-secondary btn-sm" data-action="fetch-models">一键拉取模型</button>
+        <button class="btn btn-secondary btn-sm" data-action="delete-provider">删除平台</button>
+        <span style="font-size:12px;color:var(--text-secondary)">共 ${list.length} 个模型</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:12px">
+        <div class="form-group" style="flex:1;min-width:200px">
+          <label>手动添加模型 ID</label>
+          <input class="new-model-key" placeholder="如 gpt-image-1 / google/nano-banana-2/edit">
+        </div>
+        <div class="form-group" style="min-width:130px">
+          <label>功能分类</label>
+          <select class="new-model-category">${modelCategoryOptions('text-to-image')}</select>
+        </div>
+        <button class="btn btn-secondary btn-sm" data-action="add-model" style="height:40px">添加模型</button>
+      </div>
+      ${providerModelsHtml(list)}
+    </div>
+  `;
+}
+
+async function renderModelManager() {
+  const container = document.getElementById('model-manager');
+  if (!container) return;
+  container.innerHTML = '<p style="font-size:13px;color:var(--text-secondary)">加载模型配置...</p>';
+
+  let providers = [];
+  let models = [];
+  try {
+    [providers, models] = await Promise.all([
+      api('GET', '/models/providers'),
+      api('GET', '/models/all')
+    ]);
+  } catch (err) {
+    container.innerHTML = `<p class="error-msg show">${escapeHtml(err.message)}</p>`;
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="card" style="margin-bottom:16px;padding:16px">
+      <h4 style="font-size:14px;margin-bottom:12px">添加供应商</h4>
+      <div class="option-row">
+        <div class="form-group">
+          <label>名称</label>
+          <input id="new-provider-name" placeholder="如 OpenAI / 硅基流动">
+        </div>
+        <div class="form-group">
+          <label>Base URL</label>
+          <input id="new-provider-url" placeholder="https://api.openai.com">
+        </div>
+        <div class="form-group">
+          <label>API Key</label>
+          <input id="new-provider-key" type="password" placeholder="sk-...">
+        </div>
+        <div class="form-group">
+          <label>协议</label>
+          <select id="new-provider-protocol">
+            <option value="openai">OpenAI 兼容</option>
+            <option value="wavespeed">WaveSpeed 原生</option>
+          </select>
+        </div>
+      </div>
+      <button class="btn btn-secondary btn-sm" id="add-provider-btn" style="margin-top:12px">添加供应商</button>
+    </div>
+    ${providers.length
+      ? providers.map(p => providerCardHtml(p, models.filter(m => m.provider_id === p.id))).join('')
+      : '<p style="font-size:13px;color:var(--text-secondary)">暂无供应商，请先添加平台后再拉取模型。</p>'}
+  `;
+
+  container.onclick = async (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+
+    try {
+      if (btn.id === 'add-provider-btn') {
+        const name = document.getElementById('new-provider-name').value.trim();
+        const baseUrl = document.getElementById('new-provider-url').value.trim();
+        const apiKey = document.getElementById('new-provider-key').value.trim();
+        const protocol = document.getElementById('new-provider-protocol').value;
+        if (!name || !baseUrl) return showToast('请填写供应商名称和 Base URL', 'error');
+        await api('POST', '/models/providers', { name, base_url: baseUrl, api_key: apiKey, protocol });
+        showToast('供应商已添加', 'success');
+        await renderModelManager();
+        return;
+      }
+
+      const card = btn.closest('[data-provider-id]');
+      if (!card) return;
+      const providerId = parseInt(card.dataset.providerId, 10);
+      const action = btn.dataset.action;
+      const oldText = btn.textContent;
+      btn.disabled = true;
+
+      try {
+        if (action === 'save-provider') {
+          await api('PUT', `/models/providers/${providerId}`, {
+            name: card.querySelector('.p-name').value.trim(),
+            base_url: card.querySelector('.p-url').value.trim(),
+            api_key: card.querySelector('.p-key').value.trim(),
+            protocol: card.querySelector('.p-protocol').value,
+            enabled: card.querySelector('.p-enabled').checked
+          });
+          showToast('供应商已保存', 'success');
+          await loadAvailableModels();
+        } else if (action === 'fetch-models') {
+          btn.textContent = '拉取中...';
+          const result = await api('POST', `/models/providers/${providerId}/fetch`);
+          showToast(`拉取完成：共 ${result.total} 个模型，新增 ${result.added} 个`, 'success');
+          await renderModelManager();
+          await loadAvailableModels();
+          return;
+        } else if (action === 'delete-provider') {
+          if (!confirm('确定删除该平台及其全部模型吗？')) return;
+          await api('DELETE', `/models/providers/${providerId}`);
+          showToast('供应商已删除', 'success');
+          await renderModelManager();
+          await loadAvailableModels();
+          return;
+        } else if (action === 'add-model') {
+          const modelKey = card.querySelector('.new-model-key').value.trim();
+          if (!modelKey) return showToast('请填写模型 ID', 'error');
+          await api('POST', '/models', {
+            provider_id: providerId,
+            model_key: modelKey,
+            category: card.querySelector('.new-model-category').value,
+            protocol: card.querySelector('.p-protocol').value
+          });
+          showToast('模型已添加', 'success');
+          await renderModelManager();
+          await loadAvailableModels();
+          return;
+        } else if (action === 'save-model' || action === 'delete-model') {
+          const row = btn.closest('tr');
+          const modelId = parseInt(row.dataset.modelId, 10);
+          if (action === 'delete-model') {
+            if (!confirm('确定删除该模型吗？')) return;
+            await api('DELETE', `/models/${modelId}`);
+            showToast('模型已删除', 'success');
+          } else {
+            await api('PUT', `/models/${modelId}`, {
+              display_name: row.querySelector('.m-name').value.trim(),
+              category: row.querySelector('.m-category').value,
+              protocol: row.querySelector('.m-protocol').value,
+              enabled: row.querySelector('.m-enabled').checked
+            });
+            showToast('模型已保存', 'success');
+          }
+          await loadAvailableModels();
+          return;
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  // 启用/禁用开关即时生效
+  container.onchange = async (e) => {
+    if (!e.target.classList.contains('m-enabled')) return;
+    const row = e.target.closest('tr');
+    try {
+      await api('PUT', `/models/${row.dataset.modelId}`, { enabled: e.target.checked });
+      showToast(e.target.checked ? '模型已启用' : '模型已禁用', 'success');
+      await loadAvailableModels();
+    } catch (err) {
+      e.target.checked = !e.target.checked;
+      showToast(err.message, 'error');
+    }
+  };
 }
 
 // ===== 个人设置 =====
@@ -1932,6 +2379,7 @@ function formatDate(dateStr) {
   if (licenseData.authorized) {
     // 已授权，正常加载
     loadPublicSettings();
+    if (state.token) await loadAvailableModels();
   }
   render();
 })();
