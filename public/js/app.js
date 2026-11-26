@@ -560,7 +560,12 @@ function renderGenerate(container) {
   const isVideo = state.generateMode === 'video';
   const pageTitle = isVideo ? '视频生成' : '图片生成';
   const pageDesc = isVideo ? '使用所选模型生成视频' : '使用文生图或图生图生成您想要的图片';
-  const availableModels = (state.models || []).filter(m => m.category === state.generateType);
+  // 图像类模型（FlyBird / OpenAI 兼容）同一模型既可文生图也可图生图，两个标签页都要能看到
+  const IMAGE_CATS = ['text-to-image', 'image-to-image'];
+  const availableModels = (state.models || []).filter(m =>
+    m.category === state.generateType ||
+    (IMAGE_CATS.includes(m.category) && IMAGE_CATS.includes(state.generateType) && m.protocol !== 'wavespeed')
+  );
   if (state.generateModelId && !availableModels.some(m => String(m.id) === String(state.generateModelId))) {
     state.generateModelId = '';
   }
@@ -1902,9 +1907,9 @@ async function renderSettings(container) {
       <div class="settings-section">
         <h3>🔑 API 配置</h3>
         <div class="setting-item">
-          <label>WaveSpeed API Key</label>
-          <input type="password" id="set-api-key" value="${state.settings.wavespeed_api_key || ''}" placeholder="输入您的 WaveSpeed API Key">
-          <div class="hint">在 wavespeed.ai 获取 API Key</div>
+          <label>系统默认 API Key（WaveSpeed）</label>
+          <input type="password" id="set-api-key" value="${state.settings.wavespeed_api_key || ''}" placeholder="仅在未选择模型时使用">
+          <div class="hint">仅用于系统默认模型（wavespeed.ai）；FlyBird 等第三方平台的密钥请在「模型管理 → 供应商」中填写</div>
         </div>
       </div>
       <div class="settings-section">
@@ -2042,7 +2047,8 @@ const MODEL_CATEGORY_LABELS = {
 };
 const MODEL_PROTOCOL_LABELS = {
   openai: 'OpenAI 兼容',
-  wavespeed: 'WaveSpeed 原生'
+  wavespeed: 'WaveSpeed 原生',
+  flybird: 'FlyBird 图像'
 };
 
 function modelCategoryOptions(selected) {
@@ -2163,11 +2169,11 @@ async function renderModelManager() {
       <div class="option-row">
         <div class="form-group">
           <label>名称</label>
-          <input id="new-provider-name" placeholder="如 OpenAI / 硅基流动">
+          <input id="new-provider-name" placeholder="如 FlyBird / OpenAI / 硅基流动">
         </div>
         <div class="form-group">
           <label>Base URL</label>
-          <input id="new-provider-url" placeholder="https://api.openai.com">
+          <input id="new-provider-url" placeholder="FlyBird 填 https://api.flybird-ai.com/api">
         </div>
         <div class="form-group">
           <label>API Key</label>
@@ -2175,10 +2181,8 @@ async function renderModelManager() {
         </div>
         <div class="form-group">
           <label>协议</label>
-          <select id="new-provider-protocol">
-            <option value="openai">OpenAI 兼容</option>
-            <option value="wavespeed">WaveSpeed 原生</option>
-          </select>
+          <select id="new-provider-protocol">${modelProtocolOptions('openai')}</select>
+          <div class="hint">FlyBird 平台请选「FlyBird 图像」，它使用 /v1/generate + /v1/result，不是 OpenAI 图片接口</div>
         </div>
       </div>
       <button class="btn btn-secondary btn-sm" id="add-provider-btn" style="margin-top:12px">添加供应商</button>

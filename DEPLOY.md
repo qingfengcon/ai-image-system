@@ -8,7 +8,7 @@
 | Node.js | 16.x 及以上 |
 | 内存 | 512MB 及以上 |
 | 磁盘 | 100MB 及以上（不含上传文件） |
-| 网络 | 需要访问 api.wavespeed.ai |
+| 网络 | 需要访问 api.wavespeed.ai、api.flybird-ai.com |
 
 ## 2. 快速部署（一键部署）
 
@@ -69,8 +69,12 @@ npm install
 编辑项目根目录下的 `.env` 文件：
 
 ```env
-# WaveSpeed API Key（必填，在系统设置中也可修改）
+# WaveSpeed API Key（系统默认模型使用，在系统设置中也可修改）
 WAVESPEED_API_KEY=your_wavespeed_api_key_here
+
+# FlyBird 平台密钥（可选兜底，推荐在「模型管理 → 供应商」中配置）
+FLYBIRD_BASE_URL=https://api.flybird-ai.com/api
+FLYBIRD_API_KEY=your_flybird_api_key_here
 
 # JWT 密钥（建议修改为随机字符串）
 JWT_SECRET=ai-image-system-secret-key-2024
@@ -226,10 +230,14 @@ ai-image-system/
 ├── routes/
 │   ├── auth.js         # 用户认证路由
 │   ├── tasks.js        # 任务管理路由
+│   ├── models.js       # 模型平台与模型管理路由
 │   ├── stats.js        # 统计路由
 │   └── settings.js     # 系统设置路由
 ├── services/
-│   └── wavespeed.js    # WaveSpeed API 服务
+│   ├── wavespeed.js    # WaveSpeed API 服务
+│   ├── flybird.js      # FlyBird 图像接口（/v1/generate + /v1/result）
+│   ├── openaiCompatible.js  # 通用 OpenAI 兼容图像接口
+│   └── modelRegistry.js     # 模型/平台解析与模型列表拉取
 ├── public/
 │   ├── index.html      # 前端页面
 │   ├── css/style.css   # 样式文件
@@ -238,7 +246,40 @@ ai-image-system/
 └── uploads/            # 上传文件（自动创建）
 ```
 
-## 7. 常见问题
+## 7. 模型平台接入（FlyBird 与 WaveSpeed 共存）
+
+系统同时支持三种调用协议，按「模型所属平台 + 模型协议」逐条任务分发，互不影响：
+
+| 协议 | 调用方式 | 适用平台 |
+|------|---------|---------|
+| WaveSpeed 原生 | `POST /api/v3/{model路径}` + `GET /api/v3/predictions/{id}/result`，参考图先传 CDN | wavespeed.ai（**系统默认，保持原有调用方式**） |
+| FlyBird 图像 | `POST /v1/generate` 提交 + `GET /v1/result?id=` 轮询 | flybird-ai.com |
+| OpenAI 兼容 | `POST /v1/images/generations`、`POST /v1/images/edits` | 真正实现 OpenAI 图片接口的平台 |
+
+兼容性说明（升级后原 WaveSpeed 用法不变）：
+
+- 生成时**不选择模型**，仍走系统默认 WaveSpeed（密钥取 `WAVESPEED_API_KEY` / 系统设置，地址取 `api.wavespeed.ai/api/v3`）
+- WaveSpeed 平台模型的 `enable_sync_mode`、`enable_web_search`、`resolution`、`output_format`、参考图上传 CDN 等参数与轮询逻辑保持原样
+- 文生视频 / 图生视频目前仅支持 WaveSpeed 协议模型（Kling 等），FlyBird 与 OpenAI 兼容模型会在提交时给出明确提示
+- 协议识别只针对 Base URL 含 `flybird` 的平台，不会把已有的 WaveSpeed 平台改判
+- 如需把 WaveSpeed 指向自建网关，可设置 `WAVESPEED_BASE_URL`
+
+FlyBird 配置步骤：
+
+1. 名称：`FlyBird`；Base URL：`https://api.flybird-ai.com/api`（带 `/api`，接口为 `/api/v1/*`）
+2. API Key：在 FlyBird 控制台「API 密钥」中创建
+3. 协议：选择 **FlyBird 图像**（若历史数据误选为「OpenAI 兼容」，启动时的数据库迁移会自动纠正）
+4. 点击「一键拉取模型」获取 Nano Banana / GPT Image 等图像模型
+
+FlyBird 的图像接口要点：
+
+- 没有 `/v1/images/generations` 接口，按 OpenAI 图片协议调用会被网关返回 nginx 404
+- 参数使用驼峰命名：`prompt`、`images`（参考图，支持公网地址或 Base64）、`aspectRatio`、`imageSize`（1K/2K/4K）、`quality`、`replyType`
+- 图生图的参考图由系统自动转成 Base64 传入，无需外网可访问地址
+- 任务状态：`running` / `succeeded` / `failed` / `violation`，其中 `violation`（内容不合规）会标记为任务失败并自动退款
+- 结果地址为第三方直链，系统会在任务完成后自动下载到 `uploads/output` 保存
+
+## 8. 常见问题
 
 ### Q: 启动报错 `EADDRINUSE`
 端口 3000 被占用，修改 `.env` 中的 `PORT` 为其他端口，或关闭占用进程：
@@ -257,10 +298,14 @@ kill <PID>
 2. 确认服务器和客户端在同一局域网
 3. 确认服务器监听的是 `0.0.0.0` 而非 `127.0.0.1`
 
-### Q: 任务一直显示"处理中"
-1. 检查 WaveSpeed API Key 是否有效
-2. 查看服务器日志中的 `[WaveSpeed]` 和 `[Poll]` 标签输出
-3. 确认服务器能正常访问 api.wavespeed.ai
+### Q: 任务一直显示“处理中”
+1. 检查所选平台的 API Key 是否有效（系统默认模型用 `WAVESPEED_API_KEY`，FlyBird 等在「模型管理 → 供应商」中配置）
+2. 查看服务器日志中的 `[WaveSpeed]`、`[FlyBird]`、`[OpenAI]` 和 `[Poll]` 标签输出
+3. 确认服务器能正常访问 api.wavespeed.ai / api.flybird-ai.com
+
+### Q: 调用 FlyBird 报 `404 Not Found`（nginx 返回 HTML）
+说明该模型被当成了 OpenAI 图片协议，去请求了 FlyBird 并不存在的 `/v1/images/generations`。
+处理方式：在「模型管理」把该平台（及其模型）的协议改为 **FlyBird 图像**，或直接重启服务，迁移程序会把 Base URL 含 `flybird` 的平台自动纠正过来。
 
 ### Q: npm install 失败
 1. 检查网络连接

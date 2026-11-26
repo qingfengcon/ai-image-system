@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS providers (
   name TEXT NOT NULL,
   base_url TEXT NOT NULL,
   api_key TEXT DEFAULT '',
-  protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+  protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed', 'flybird')),
   enabled INTEGER DEFAULT 1,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS models (
   model_key TEXT NOT NULL,
   display_name TEXT,
   category TEXT DEFAULT 'other' CHECK(category IN ('text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'chat', 'other')),
-  protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+  protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed', 'flybird')),
   enabled INTEGER DEFAULT 1,
   is_custom INTEGER DEFAULT 0,
   sort_order INTEGER DEFAULT 0,

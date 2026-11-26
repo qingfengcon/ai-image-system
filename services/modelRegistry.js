@@ -41,6 +41,20 @@ function buildUrl(baseUrl, pathname) {
   return base + pathname;
 }
 
+// 文生图 / 图生图属于同一类图像能力，FlyBird 等聚合平台一个模型同时支持两种输入
+const IMAGE_CATEGORIES = ['text-to-image', 'image-to-image'];
+function isImageCategory(value) {
+  return IMAGE_CATEGORIES.includes(value);
+}
+
+// FlyBird 走的是自有图像接口（/v1/generate + /v1/result），并不是 OpenAI 图片协议。
+// 老数据里它常被配成「OpenAI 兼容」，这里按地址自动纠正，避免调用 /v1/images/generations 报 404
+function detectProtocol(protocol, baseUrl) {
+  const p = protocol || 'openai';
+  if (p === 'openai' && /flybird/i.test(String(baseUrl || ''))) return 'flybird';
+  return p;
+}
+
 // 解析任务实际使用的模型运行参数；modelId 为空表示使用系统默认（旧版 WaveSpeed）
 function resolveModelRuntime(modelId, expectedType, options = {}) {
   if (!modelId) return null;
@@ -70,13 +84,22 @@ function resolveModelRuntime(modelId, expectedType, options = {}) {
     }
   }
   if (expectedType && row.category !== expectedType) {
-    const err = new Error('所选模型类型与当前任务不匹配');
-    err.statusCode = 400;
-    throw err;
+    // 图像类模型（FlyBird / 通用 OpenAI 兼容平台）同一模型既可文生图也可图生图，不做硬性区分；
+    // WaveSpeed 的模型地址本身就是 text-to-image / edit 两个不同接口，必须严格匹配
+    const protocol = row.protocol || row.provider_protocol || 'openai';
+    const sameImageGroup = protocol !== 'wavespeed'
+      && isImageCategory(expectedType)
+      && isImageCategory(row.category);
+    if (!sameImageGroup) {
+      const err = new Error('所选模型类型与当前任务不匹配');
+      err.statusCode = 400;
+      throw err;
+    }
   }
+  const protocol = detectProtocol(row.protocol || row.provider_protocol || 'openai', row.provider_base_url);
   return {
     id: row.id,
-    protocol: row.protocol || row.provider_protocol || 'openai',
+    protocol,
     baseUrl: normalizeBaseUrl(row.provider_base_url),
     apiKey: row.provider_api_key || '',
     modelKey: row.model_key,
@@ -89,10 +112,14 @@ function resolveModelRuntime(modelId, expectedType, options = {}) {
 // 拉取平台模型列表（兼容 OpenAI /v1/models 与 WaveSpeed /models）
 async function fetchProviderModels(provider) {
   const baseUrl = normalizeBaseUrl(provider.base_url);
+  const protocol = detectProtocol(provider.protocol, baseUrl);
   const headers = provider.api_key ? { Authorization: `Bearer ${provider.api_key}` } : {};
-  const candidates = provider.protocol === 'wavespeed'
+  const candidates = protocol === 'wavespeed'
     ? [`${baseUrl}/models`, `${baseUrl}/api/v3/models`]
-    : [buildUrl(baseUrl, '/v1/models'), `${baseUrl}/models`];
+    : protocol === 'flybird'
+      // FlyBird 网关挂在 /api 下：https://api.flybird-ai.com/api/v1/models
+      ? [buildUrl(baseUrl, '/v1/models'), `${baseUrl}/api/v1/models`, `${baseUrl}/v1/models`]
+      : [buildUrl(baseUrl, '/v1/models'), `${baseUrl}/models`];
 
   let lastError = null;
   for (const url of [...new Set(candidates)]) {
@@ -121,6 +148,8 @@ module.exports = {
   classifyModel,
   normalizeBaseUrl,
   buildUrl,
+  detectProtocol,
+  isImageCategory,
   resolveModelRuntime,
   fetchProviderModels
 };

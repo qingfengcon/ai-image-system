@@ -121,7 +121,7 @@ function migrateDb() {
           name TEXT NOT NULL,
           base_url TEXT NOT NULL,
           api_key TEXT DEFAULT '',
-          protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+          protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed', 'flybird')),
           enabled INTEGER DEFAULT 1,
           created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
@@ -133,7 +133,7 @@ function migrateDb() {
           model_key TEXT NOT NULL,
           display_name TEXT,
           category TEXT DEFAULT 'other' CHECK(category IN ('text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'chat', 'other')),
-          protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed')),
+          protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed', 'flybird')),
           enabled INTEGER DEFAULT 1,
           is_custom INTEGER DEFAULT 0,
           sort_order INTEGER DEFAULT 0,
@@ -146,6 +146,87 @@ function migrateDb() {
       saveDb();
     } catch (e) {
       console.error('[Migration] providers/models 表迁移异常:', e.message);
+    }
+
+    // 协议字段增加 flybird（FlyBird 平台使用自有图像接口，不是 OpenAI 图片协议）
+    try {
+      const providerTable = queryAll("SELECT sql FROM sqlite_master WHERE type='table' AND name='providers'");
+      const modelTable = queryAll("SELECT sql FROM sqlite_master WHERE type='table' AND name='models'");
+      const providerStale = providerTable.length > 0 && !String(providerTable[0].sql).includes("'flybird'");
+      const modelStale = modelTable.length > 0 && !String(modelTable[0].sql).includes("'flybird'");
+
+      if (providerStale || modelStale) {
+        console.log('[Migration] 更新 providers/models 协议约束，支持 FlyBird...');
+        // 重命名表时不自动改写其它表的引用，避免 models 的外键指向 *_new
+        db.run('PRAGMA legacy_alter_table = ON');
+
+        db.run(`
+          CREATE TABLE providers_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            api_key TEXT DEFAULT '',
+            protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed', 'flybird')),
+            enabled INTEGER DEFAULT 1,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          )
+        `);
+        db.run(`INSERT INTO providers_new (id, name, base_url, api_key, protocol, enabled, created_at)
+                SELECT id, name, base_url, api_key, protocol, enabled, created_at FROM providers`);
+        db.run('DROP TABLE providers');
+        db.run('ALTER TABLE providers_new RENAME TO providers');
+
+        db.run(`
+          CREATE TABLE models_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id INTEGER NOT NULL,
+            model_key TEXT NOT NULL,
+            display_name TEXT,
+            category TEXT DEFAULT 'other' CHECK(category IN ('text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'chat', 'other')),
+            protocol TEXT DEFAULT 'openai' CHECK(protocol IN ('openai', 'wavespeed', 'flybird')),
+            enabled INTEGER DEFAULT 1,
+            is_custom INTEGER DEFAULT 0,
+            sort_order INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(provider_id, model_key),
+            FOREIGN KEY (provider_id) REFERENCES providers(id)
+          )
+        `);
+        db.run(`INSERT INTO models_new (id, provider_id, model_key, display_name, category, protocol, enabled, is_custom, sort_order, created_at, updated_at)
+                SELECT id, provider_id, model_key, display_name, category, protocol, enabled, is_custom, sort_order, created_at, updated_at FROM models`);
+        db.run('DROP TABLE models');
+        db.run('ALTER TABLE models_new RENAME TO models');
+
+        db.run('PRAGMA legacy_alter_table = OFF');
+
+        // 表重建后自增序列可能丢失，按当前最大 ID 复位
+        ['providers', 'models'].forEach(name => {
+          try {
+            db.run(`DELETE FROM sqlite_sequence WHERE name = '${name}'`);
+            db.run(`INSERT INTO sqlite_sequence (name, seq) SELECT '${name}', IFNULL(MAX(id), 0) FROM ${name}`);
+          } catch (e) { /* 表非 AUTOINCREMENT 时无 sqlite_sequence 记录 */ }
+        });
+
+        saveDb();
+        console.log('[Migration] providers/models 协议约束更新完成');
+      }
+
+      // 已按 OpenAI 兼容方式配置的 FlyBird 平台自动切换为 FlyBird 协议
+      const flybirdRows = queryOne(
+        `SELECT (SELECT COUNT(*) FROM providers WHERE protocol = 'openai' AND lower(base_url) LIKE '%flybird%') AS p,
+                (SELECT COUNT(*) FROM models WHERE protocol = 'openai'
+                   AND provider_id IN (SELECT id FROM providers WHERE lower(base_url) LIKE '%flybird%')) AS m`
+      );
+      if (flybirdRows && (flybirdRows.p > 0 || flybirdRows.m > 0)) {
+        console.log('[Migration] 检测到 FlyBird 平台仍使用 OpenAI 兼容协议，自动纠正...');
+        db.run(`UPDATE providers SET protocol = 'flybird' WHERE protocol = 'openai' AND lower(base_url) LIKE '%flybird%'`);
+        db.run(`UPDATE models SET protocol = 'flybird' WHERE protocol = 'openai'
+                AND provider_id IN (SELECT id FROM providers WHERE lower(base_url) LIKE '%flybird%')`);
+        saveDb();
+      }
+    } catch (e) {
+      console.error('[Migration] FlyBird 协议迁移异常:', e.message);
     }
 
     // tasks 表增加模型相关字段

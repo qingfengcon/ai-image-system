@@ -1,16 +1,23 @@
 const express = require('express');
 const { queryAll, queryOne, run } = require('../db/database');
 const { authMiddleware, adminMiddleware } = require('../middleware/auth');
-const { classifyModel, normalizeBaseUrl, fetchProviderModels } = require('../services/modelRegistry');
+const { classifyModel, normalizeBaseUrl, detectProtocol, fetchProviderModels } = require('../services/modelRegistry');
 
 const router = express.Router();
 
 const CATEGORIES = ['text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'chat', 'other'];
-const PROTOCOLS = ['openai', 'wavespeed'];
+const PROTOCOLS = ['openai', 'wavespeed', 'flybird'];
 
 function parseId(value) {
   const id = parseInt(value, 10);
   return Number.isFinite(id) ? id : null;
+}
+
+// 选择调用协议：优先取用户填写值，再按平台地址自动识别
+// （FlyBird 使用自有图像接口，配成 OpenAI 兼容会导致 404）
+function pickProtocol(value, baseUrl, fallback = 'openai') {
+  const raw = PROTOCOLS.includes(value) ? value : fallback;
+  return detectProtocol(raw, baseUrl);
 }
 
 // 前台可用模型（已启用模型 + 已启用平台）
@@ -51,7 +58,7 @@ router.post('/providers', authMiddleware, adminMiddleware, (req, res) => {
     const name = String(req.body.name || '').trim();
     const baseUrl = normalizeBaseUrl(req.body.base_url);
     const apiKey = String(req.body.api_key || '').trim();
-    const protocol = PROTOCOLS.includes(req.body.protocol) ? req.body.protocol : 'openai';
+    const protocol = pickProtocol(req.body.protocol, baseUrl);
     if (!name || !baseUrl) return res.status(400).json({ error: '请填写供应商名称和 Base URL' });
 
     run('INSERT INTO providers (name, base_url, api_key, protocol, enabled) VALUES (?, ?, ?, ?, 1)',
@@ -75,12 +82,18 @@ router.put('/providers/:id', authMiddleware, adminMiddleware, (req, res) => {
     const name = req.body.name !== undefined ? String(req.body.name).trim() : provider.name;
     const baseUrl = req.body.base_url !== undefined ? normalizeBaseUrl(req.body.base_url) : provider.base_url;
     const apiKey = req.body.api_key !== undefined ? String(req.body.api_key).trim() : provider.api_key;
-    const protocol = PROTOCOLS.includes(req.body.protocol) ? req.body.protocol : provider.protocol;
+    const protocol = pickProtocol(req.body.protocol, baseUrl, provider.protocol);
     const enabled = req.body.enabled !== undefined ? (req.body.enabled ? 1 : 0) : provider.enabled;
     if (!name || !baseUrl) return res.status(400).json({ error: '供应商名称和 Base URL 不能为空' });
 
     run('UPDATE providers SET name = ?, base_url = ?, api_key = ?, protocol = ?, enabled = ? WHERE id = ?',
       [name, baseUrl, apiKey, protocol, enabled, id]);
+    // 平台协议变化时同步其下模型，避免模型仍按旧的 OpenAI 图片协议调用
+    if (protocol !== provider.protocol) {
+      run(`UPDATE models SET protocol = ?, updated_at = CURRENT_TIMESTAMP WHERE provider_id = ? AND is_custom = 0`,
+        [protocol, id]);
+      console.log(`[Models] 供应商 #${id} 协议调整为 ${protocol}，已同步非自定义模型`);
+    }
     res.json(queryOne('SELECT * FROM providers WHERE id = ?', [id]));
   } catch (err) {
     console.error(`[Models] 更新供应商失败: ${err.message}`);
@@ -119,7 +132,7 @@ router.post('/providers/:id/fetch', authMiddleware, adminMiddleware, async (req,
 
     const existing = queryAll('SELECT model_key FROM models WHERE provider_id = ?', [id]);
     const existingKeys = new Set(existing.map(m => m.model_key));
-    const protocol = provider.protocol === 'wavespeed' ? 'wavespeed' : 'openai';
+    const protocol = detectProtocol(provider.protocol, provider.base_url);
 
     let added = 0;
     for (const key of modelKeys) {
@@ -170,9 +183,7 @@ router.post('/', authMiddleware, adminMiddleware, (req, res) => {
     }
 
     const category = CATEGORIES.includes(req.body.category) ? req.body.category : classifyModel(modelKey);
-    const protocol = PROTOCOLS.includes(req.body.protocol)
-      ? req.body.protocol
-      : (provider.protocol === 'wavespeed' ? 'wavespeed' : 'openai');
+    const protocol = pickProtocol(req.body.protocol, provider.base_url, provider.protocol);
     const displayName = String(req.body.display_name || modelKey).trim();
 
     run('INSERT INTO models (provider_id, model_key, display_name, category, protocol, enabled, is_custom) VALUES (?, ?, ?, ?, ?, 1, 1)',
@@ -193,7 +204,8 @@ router.put('/:id', authMiddleware, adminMiddleware, (req, res) => {
 
     const displayName = req.body.display_name !== undefined ? String(req.body.display_name).trim() : model.display_name;
     const category = CATEGORIES.includes(req.body.category) ? req.body.category : model.category;
-    const protocol = PROTOCOLS.includes(req.body.protocol) ? req.body.protocol : model.protocol;
+    const provider = queryOne('SELECT * FROM providers WHERE id = ?', [model.provider_id]);
+    const protocol = pickProtocol(req.body.protocol, provider?.base_url, model.protocol);
     const enabled = req.body.enabled !== undefined ? (req.body.enabled ? 1 : 0) : model.enabled;
 
     run(`UPDATE models SET display_name = ?, category = ?, protocol = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,

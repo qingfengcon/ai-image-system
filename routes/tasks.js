@@ -7,6 +7,7 @@ const { queryAll, queryOne, run } = require('../db/database');
 const { authMiddleware, adminMiddleware } = require('../middleware/auth');
 const wavespeed = require('../services/wavespeed');
 const openaiCompatible = require('../services/openaiCompatible');
+const flybird = require('../services/flybird');
 const { resolveModelRuntime } = require('../services/modelRegistry');
 
 const router = express.Router();
@@ -19,6 +20,11 @@ function getModelRuntime(body, expectedType, options) {
 
 function isOpenAI(runtime) {
   return !!runtime && runtime.protocol === 'openai';
+}
+
+// FlyBird 平台：POST /v1/generate 提交异步任务 + GET /v1/result 轮询
+function isFlybird(runtime) {
+  return !!runtime && runtime.protocol === 'flybird';
 }
 
 // WaveSpeed 协议的自定义模型调用参数
@@ -80,6 +86,39 @@ function normalizeOpenAIOutputs(taskId, images) {
     else if (img.b64) outputs.push(saveInlineImage(taskId, img.b64));
   }
   return [...new Set(outputs)];
+}
+
+// 统一不同协议的远程任务视图：{ status, images, error, inferenceTime, progress }
+async function fetchRemoteResult(runtime, requestId, taskId) {
+  if (isFlybird(runtime)) {
+    const res = await flybird.getTaskResult(runtime, requestId);
+    return {
+      status: res.status,
+      images: res.images,
+      error: res.error,
+      inferenceTime: null,
+      progress: res.progress
+    };
+  }
+  const result = await wavespeed.getTaskResult(requestId, wavespeedOptions(runtime));
+  return {
+    status: result.data?.status,
+    images: (result.data?.outputs || []).map(url => ({ url })),
+    error: result.data?.error,
+    inferenceTime: result.data?.timings?.inference || null
+  };
+}
+
+// 生成结果落库（远程直链 / base64 均转为本地可访问地址）
+async function commitTaskOutputs(taskId, images, extra = {}) {
+  const outputs = normalizeOpenAIOutputs(taskId, images);
+  if (outputs.length === 0) throw new Error('接口未返回图片结果');
+  run(
+    'UPDATE tasks SET status = ?, output_images = ?, inference_time = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?',
+    ['completed', JSON.stringify(outputs), extra.inferenceTime || null, taskId]
+  );
+  await downloadOutputImages(taskId, outputs);
+  return outputs;
 }
 
 // 配置文件上传
@@ -163,6 +202,36 @@ router.post('/text-to-image', authMiddleware, async (req, res) => {
         const taskId = taskResult.lastInsertRowid;
 
         try {
+          // FlyBird：异步任务模式，提交后用 /v1/result 轮询
+          if (isFlybird(runtime)) {
+            console.log(`[Task] 调用 FlyBird 文生图 (taskId=${taskId})...`);
+            const created = await flybird.createTask(runtime, {
+              prompt: taskPrompt,
+              aspectRatio: finalAspectRatio,
+              resolution: finalResolution
+            });
+            const images = flybird.extractResults(created);
+            const requestId = created?.id || created?.data?.id;
+
+            // 平台直接返回结果时（部分模型忽略 replyType）立即完成
+            if (images.length > 0) {
+              const outputs = await commitTaskOutputs(taskId, images);
+              console.log(`[Task] 任务 ${taskId} 生成完成，输出 ${outputs.length} 个文件`);
+              taskIds.push(taskId);
+              requestIds.push(requestId || null);
+              continue;
+            }
+            if (!requestId) throw new Error('FlyBird 未返回任务 ID');
+
+            run('UPDATE tasks SET request_id = ? WHERE id = ?', [requestId, taskId]);
+            console.log(`[Task] 任务 ${taskId} 已绑定 FlyBird 任务 ${requestId}, 开始轮询`);
+            pollTaskResult(taskId, requestId, undefined, runtime);
+
+            taskIds.push(taskId);
+            requestIds.push(requestId);
+            continue;
+          }
+
           // OpenAI 兼容协议为同步接口，直接返回图片
           if (isOpenAI(runtime)) {
             console.log(`[Task] 调用 OpenAI 兼容文生图 (${taskId})...`);
@@ -170,13 +239,7 @@ router.post('/text-to-image', authMiddleware, async (req, res) => {
               prompt: taskPrompt,
               aspectRatio: finalAspectRatio
             });
-            const outputs = normalizeOpenAIOutputs(taskId, images);
-            if (outputs.length === 0) throw new Error('接口未返回图片结果');
-            run(
-              'UPDATE tasks SET status = ?, output_images = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?',
-              ['completed', JSON.stringify(outputs), taskId]
-            );
-            await downloadOutputImages(taskId, outputs);
+            const outputs = await commitTaskOutputs(taskId, images);
             console.log(`[Task] 任务 ${taskId} 生成完成，输出 ${outputs.length} 个文件`);
             taskIds.push(taskId);
             requestIds.push(null);
@@ -203,8 +266,8 @@ router.post('/text-to-image', authMiddleware, async (req, res) => {
           taskIds.push(taskId);
           requestIds.push(requestId);
         } catch (apiErr) {
-          const errorMsg = apiErr.response?.data?.message || apiErr.message;
-          console.error(`[Task] WaveSpeed API调用失败: taskId=${taskId}, 错误: ${errorMsg}`);
+          const errorMsg = apiErr.response?.data?.message || apiErr.response?.data?.error?.message || apiErr.message;
+          console.error(`[Task] ${modelLabel(runtime)} 调用失败: taskId=${taskId}, 错误: ${errorMsg}`);
           console.error(`[Task] API错误详情: status=${apiErr.response?.status}, data=${JSON.stringify(apiErr.response?.data || {})}`);
           run('UPDATE tasks SET status = ?, error = ? WHERE id = ?', ['failed', errorMsg, taskId]);
           lastError = errorMsg;
@@ -292,9 +355,19 @@ router.post('/image-to-image', authMiddleware, upload.array('images', 14), async
     const imageUrls = files.map(f => `/uploads/input/${f.filename}`);
     console.log(`[Task] 上传文件本地路径: ${JSON.stringify(imageUrls)}`);
 
-    // 上传图片到WaveSpeed CDN获取公网URL（OpenAI 兼容协议直接读取本地文件，无需上传）
+    // 上传图片到WaveSpeed CDN获取公网URL（OpenAI 兼容协议直接读取本地文件，FlyBird 使用 Base64，均无需上传）
     let cdnUrls = [];
-    if (!isOpenAI(runtime)) {
+    let flybirdImages = [];
+    if (isFlybird(runtime)) {
+      try {
+        flybirdImages = flybird.toDataUrls(files);
+        console.log(`[Task] FlyBird 参考图已转为 Base64: ${flybirdImages.length}张`);
+      } catch (readErr) {
+        console.error(`[Task] 参考图转 Base64 失败: ${readErr.message}`);
+        return res.status(500).json({ error: '参考图片读取失败: ' + readErr.message });
+      }
+    }
+    if (!isOpenAI(runtime) && !isFlybird(runtime)) {
       try {
         console.log(`[Task] 开始上传图片到WaveSpeed CDN...`);
         for (let i = 0; i < files.length; i++) {
@@ -327,6 +400,36 @@ router.post('/image-to-image', authMiddleware, upload.array('images', 14), async
         console.log(`[Task] 任务记录已创建: taskId=${taskId}`);
 
         try {
+          // FlyBird：参考图走 images 字段（Base64），提交后轮询 /v1/result
+          if (isFlybird(runtime)) {
+            console.log(`[Task] 调用 FlyBird 图生图 (taskId=${taskId})...`);
+            const created = await flybird.createTask(runtime, {
+              prompt: taskPrompt,
+              images: flybirdImages,
+              aspectRatio: finalAspectRatio,
+              resolution: finalResolution
+            });
+            const images = flybird.extractResults(created);
+            const requestId = created?.id || created?.data?.id;
+
+            if (images.length > 0) {
+              const outputs = await commitTaskOutputs(taskId, images);
+              console.log(`[Task] 任务 ${taskId} 生成完成，输出 ${outputs.length} 个文件`);
+              taskIds.push(taskId);
+              requestIds.push(requestId || null);
+              continue;
+            }
+            if (!requestId) throw new Error('FlyBird 未返回任务 ID');
+
+            run('UPDATE tasks SET request_id = ? WHERE id = ?', [requestId, taskId]);
+            console.log(`[Task] 任务 ${taskId} 已绑定 FlyBird 任务 ${requestId}, 开始轮询`);
+            pollTaskResult(taskId, requestId, undefined, runtime);
+
+            taskIds.push(taskId);
+            requestIds.push(requestId);
+            continue;
+          }
+
           // OpenAI 兼容协议为同步接口，直接返回图片
           if (isOpenAI(runtime)) {
             console.log(`[Task] 调用 OpenAI 兼容图生图 (taskId=${taskId})...`);
@@ -335,13 +438,7 @@ router.post('/image-to-image', authMiddleware, upload.array('images', 14), async
               files,
               aspectRatio: finalAspectRatio
             });
-            const outputs = normalizeOpenAIOutputs(taskId, images);
-            if (outputs.length === 0) throw new Error('接口未返回图片结果');
-            run(
-              'UPDATE tasks SET status = ?, output_images = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?',
-              ['completed', JSON.stringify(outputs), taskId]
-            );
-            await downloadOutputImages(taskId, outputs);
+            const outputs = await commitTaskOutputs(taskId, images);
             console.log(`[Task] 任务 ${taskId} 生成完成，输出 ${outputs.length} 个文件`);
             taskIds.push(taskId);
             requestIds.push(null);
@@ -369,8 +466,8 @@ router.post('/image-to-image', authMiddleware, upload.array('images', 14), async
           taskIds.push(taskId);
           requestIds.push(requestId);
         } catch (apiErr) {
-          const errorMsg = apiErr.response?.data?.message || apiErr.message;
-          console.error(`[Task] WaveSpeed API调用失败: taskId=${taskId}, 错误: ${errorMsg}`);
+          const errorMsg = apiErr.response?.data?.message || apiErr.response?.data?.error?.message || apiErr.message;
+          console.error(`[Task] ${modelLabel(runtime)} 调用失败: taskId=${taskId}, 错误: ${errorMsg}`);
           console.error(`[Task] API错误详情: status=${apiErr.response?.status}, data=${JSON.stringify(apiErr.response?.data || {})}`);
           run('UPDATE tasks SET status = ?, error = ? WHERE id = ?', ['failed', errorMsg, taskId]);
           lastError = errorMsg;
@@ -434,8 +531,8 @@ router.post('/text-to-video', authMiddleware, async (req, res) => {
     } catch (modelErr) {
       return res.status(modelErr.statusCode || 400).json({ error: modelErr.message });
     }
-    if (isOpenAI(runtime)) {
-      return res.status(400).json({ error: '当前模型为 OpenAI 兼容协议，暂不支持视频生成，请选择 WaveSpeed 协议模型' });
+    if (isOpenAI(runtime) || isFlybird(runtime)) {
+      return res.status(400).json({ error: `当前模型（${modelLabel(runtime)}）暂不支持视频生成，请选择 WaveSpeed 协议模型` });
     }
     console.log(`[Task] 使用模型: ${modelLabel(runtime)}`);
 
@@ -539,8 +636,8 @@ router.post('/image-to-video', authMiddleware, upload.array('images', 2), async 
     } catch (modelErr) {
       return res.status(modelErr.statusCode || 400).json({ error: modelErr.message });
     }
-    if (isOpenAI(runtime)) {
-      return res.status(400).json({ error: '当前模型为 OpenAI 兼容协议，暂不支持视频生成，请选择 WaveSpeed 协议模型' });
+    if (isOpenAI(runtime) || isFlybird(runtime)) {
+      return res.status(400).json({ error: `当前模型（${modelLabel(runtime)}）暂不支持视频生成，请选择 WaveSpeed 协议模型` });
     }
     console.log(`[Task] 使用模型: ${modelLabel(runtime)}`);
 
@@ -650,14 +747,20 @@ function pollTaskResult(taskId, requestId, maxAttemptsParam, runtime) {
     }
 
     try {
-      const result = await wavespeed.getTaskResult(requestId, wavespeedOptions(runtime));
-      const remoteStatus = result.data?.status;
-      console.log(`[Poll] 轮询结果: taskId=${taskId}, 远程状态=${remoteStatus}`);
+      const result = await fetchRemoteResult(runtime, requestId, taskId);
+      const remoteStatus = result.status;
+      console.log(`[Poll] 轮询结果: taskId=${taskId}, 远程状态=${remoteStatus}, 进度=${result.progress ?? '-'}`);
 
       if (remoteStatus === 'completed') {
+        const outputs = normalizeOpenAIOutputs(taskId, result.images);
+        if (outputs.length === 0) {
+          clearInterval(interval);
+          console.error(`[Poll] 任务已完成但没有图片输出: taskId=${taskId}`);
+          run('UPDATE tasks SET status = ?, error = ? WHERE id = ?', ['failed', '接口未返回图片结果', taskId]);
+          return;
+        }
         clearInterval(interval);
-        const outputs = [...new Set(result.data.outputs || [])];
-        const inferenceTime = result.data.timings?.inference || null;
+        const inferenceTime = result.inferenceTime || null;
         console.log(`[Poll] 任务完成: taskId=${taskId}, 输出图片=${outputs.length}张, 推理耗时=${inferenceTime}ms`);
         console.log(`[Poll] 输出图片URL: ${JSON.stringify(outputs)}`);
         run(
@@ -671,7 +774,7 @@ function pollTaskResult(taskId, requestId, maxAttemptsParam, runtime) {
         }
       } else if (remoteStatus === 'failed') {
         clearInterval(interval);
-        const errMsg = result.data.error || '生成失败';
+        const errMsg = result.error || '生成失败';
         console.error(`[Poll] 任务失败: taskId=${taskId}, 错误: ${errMsg}`);
         run('UPDATE tasks SET status = ?, error = ? WHERE id = ?',
           ['failed', errMsg, taskId]);
@@ -888,13 +991,17 @@ router.post('/:id/check', authMiddleware, async (req, res) => {
     }
 
     console.log(`[Check] 手动查询任务状态: id=${task.id}, requestId=${task.request_id}, 当前状态=${task.status}`);
-    const result = await wavespeed.getTaskResult(task.request_id, wavespeedOptions(runtime));
-    const remoteStatus = result.data?.status;
-    console.log(`[Check] 远程状态: ${remoteStatus}`);
+    const result = await fetchRemoteResult(runtime, task.request_id, task.id);
+    const remoteStatus = result.status;
+    console.log(`[Check] 远程状态: ${remoteStatus}, 协议=${modelLabel(runtime)}`);
 
     if (remoteStatus === 'completed') {
-      const outputs = [...new Set(result.data.outputs || [])];
-      const inferenceTime = result.data.timings?.inference || null;
+      const outputs = normalizeOpenAIOutputs(task.id, result.images);
+      if (outputs.length === 0) {
+        run('UPDATE tasks SET status = ?, error = ? WHERE id = ?', ['failed', '接口未返回图片结果', task.id]);
+        return res.json(queryOne('SELECT * FROM tasks WHERE id = ?', [task.id]));
+      }
+      const inferenceTime = result.inferenceTime || null;
       console.log(`[Check] 任务完成: id=${task.id}, 输出=${outputs.length}张, 推理=${inferenceTime}ms`);
       run(
         'UPDATE tasks SET status = ?, output_images = ?, inference_time = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?',
@@ -906,7 +1013,7 @@ router.post('/:id/check', authMiddleware, async (req, res) => {
       const updatedTask = queryOne('SELECT * FROM tasks WHERE id = ?', [task.id]);
       return res.json(updatedTask);
     } else if (remoteStatus === 'failed') {
-      const errMsg = result.data.error || '生成失败';
+      const errMsg = result.error || '生成失败';
       console.error(`[Check] 任务失败: id=${task.id}, 错误: ${errMsg}`);
       run('UPDATE tasks SET status = ?, error = ? WHERE id = ?',
         ['failed', errMsg, task.id]);
